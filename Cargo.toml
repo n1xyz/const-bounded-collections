@@ -1,29 +1,33 @@
 [package]
 name = "const-bounded-collections"
-version = "0.8.1"
+version = "0.10.0"
 license = "CC0-1.0"
-authors = ["Denys Zadorozhnyi <denys@zadorozhnyi.com>"]
 edition = "2024"
 description = "Rust Vec wrapper with type guarantees on lower and upper bounds for items quantity."
 repository = "https://github.com/n1xyz/const-bounded-collections"
 
 [dependencies]
-serde = { version = "1.0.123", default-features = false, features = [
+serde = { version = "1.0", default-features = false, features = [
     "alloc",
     "derive",
 ], optional = true }
-schemars = { version = "1", default-features = false, optional = true }
+schemars = { version = "1.2.0", default-features = false, optional = true }
 thiserror = { version = "2", default-features = false }
-proptest = { version = "1.7", optional = true }
-borsh = { version = "1.5.7", default-features = false, features = ["unstable__schema"], optional = true}
+proptest = { version = "1.11", optional = true }
+borsh = { version = "1.6", default-features = false, optional = true }
+kitness = { git = "https://github.com/dzmitry-lahoda/kitness", rev = "46d0ade2fb43db1f8ce0e58317d9c29e151a6cdd", default-features = false }
 
 [features]
-serde = ["dep:serde"]
-schemars = ["serde", "dep:schemars"]
+serde = ["dep:serde", "kitness/json"]
+schemars = ["serde", "dep:schemars", "kitness/json"]
 arbitrary = ["proptest"]
-borsh = ["dep:borsh"]
-nightly = []
+borsh = ["dep:borsh", "kitness/borsh"]
+borsh_schema = ["borsh", "borsh/unstable__schema"]
+panic = []
+# Opt in to direct unstable sorting methods, whose equal-key order is unspecified.
+nondeterministic = []
 
 [dev-dependencies]
-proptest = { version = "1.7" }
+proptest = { version = "1.11" }
 serde_json = { version = "1.0", default-features = false, features = ["std"]}
+no-panic = { version = "0.1.37" }
