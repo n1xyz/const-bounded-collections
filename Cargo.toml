@@ -4,6 +4,7 @@ version = "0.8.1"
 license = "CC0-1.0"
 authors = ["Denys Zadorozhnyi <denys@zadorozhnyi.com>"]
 edition = "2024"
+rust-version = "1.100"
 description = "Rust Vec wrapper with type guarantees on lower and upper bounds for items quantity."
 repository = "https://github.com/n1xyz/const-bounded-collections"
 
@@ -22,7 +23,6 @@ serde = ["dep:serde"]
 schemars = ["serde", "dep:schemars"]
 arbitrary = ["proptest"]
 borsh = ["dep:borsh"]
-nightly = []
 
 [dev-dependencies]
 proptest = { version = "1.7" }

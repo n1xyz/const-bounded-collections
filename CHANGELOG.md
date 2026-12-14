@@ -6,7 +6,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 <!-- next-header -->
 ## [Unreleased] - ReleaseDate
-- prevent out of bound construction and define empty vs nonempty at compile time
+- Support custom allocators on stable Rust 1.100 and later. Remove `nightly` from your dependency features.
+- Bounded growth now returns a `Result`. Full-range vectors retain standard `Vec` growth.
+- Remove `AsMut<Vec<…>>`. Use `as_mut_slice()` for length-preserving edits.
+- Nonempty `drain` now consumes the vector and returns two possibly empty vectors. Use `try_drain` for checked in-place removal.
+- Add `EmptyVec`, `AtLeastVec`, `FixedVec` and conversions that preserve the original allocation.
+- Keep full-range types independent of serialization features and check decoded lengths.
 - optional `borsh` support
  
 ## [0.7.1] - 2022-08-01

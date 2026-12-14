@@ -1,6 +1,48 @@
-use core::convert::TryInto;
+extern crate std;
+
+use alloc::{vec, vec::Vec};
+use std::alloc::System;
 
 use super::*;
+
+#[test]
+fn borrowed_allocator_survives_mapping_and_conversion() {
+    let allocator = System;
+    let mut items = Vec::new_in(&allocator);
+    items.extend([1u8, 2]);
+    let ptr = items.as_ptr();
+    let mut data: NonEmptyBoundedVec<_, 2, 4, &System> = items.try_into().unwrap();
+    assert_eq!(data.as_vec().as_ptr(), ptr);
+    data.push(3).unwrap();
+    for item in &mut data {
+        *item *= 2;
+    }
+    assert_eq!(data, data.clone());
+    assert_eq!(data.iter().sum::<u8>(), 12);
+
+    let mapped = data.mapped_ref(|&x| u16::from(x));
+    let mapped = mapped.try_mapped_ref(|&x| u8::try_from(x)).unwrap();
+    let mapped = mapped.mapped(u16::from).try_mapped(u8::try_from).unwrap();
+    assert_eq!(mapped, data);
+    let items: Vec<_, &System> = mapped.enumerated().into();
+    assert_eq!(items, [(0, 2), (1, 4), (2, 6)]);
+    assert_eq!(data.into_iter().collect::<Vec<_>>(), [2, 4, 6]);
+}
+
+#[test]
+fn custom_allocator_respects_bounds() {
+    let mut data = EmptyBoundedVec::<u8, 1, System>::default();
+    assert!(data.is_empty());
+    data.push(1).unwrap();
+    let mut items: Vec<_, System> = data.to_vec();
+    assert!(NonEmptyBoundedVec::<_, 2, 3, System>::from_vec(items.clone()).is_err());
+    items.push(2);
+    assert!(EmptyBoundedVec::<_, 1, System>::from_vec(items).is_err());
+
+    fn assert_traits<T: Ord + core::hash::Hash>() {}
+    assert_traits::<NonEmptyVec<u8>>();
+    assert_traits::<NonEmptyVec<u8, System>>();
+}
 
 #[test]
 fn from_vec() {
@@ -127,9 +169,16 @@ fn into_iter() {
 
 #[cfg(feature = "borsh")]
 mod borsh_tests {
-    use borsh::schema::BorshSchemaContainer;
     use super::*;
-    
+    use borsh::schema::BorshSchemaContainer;
+    use borsh::{BorshDeserialize, BorshSerialize};
+
+    #[test]
+    fn allocator_does_not_change_encoding() {
+        let data: NonEmptyBoundedVec<u8, 2, 8, System> = [1, 2].into();
+        assert_eq!(borsh::to_vec(&data).unwrap(), [2, 1, 2]);
+    }
+
     #[test]
     #[allow(clippy::expect_used)]
     fn borsh_encdec() {
@@ -163,8 +212,13 @@ mod borsh_tests {
 #[cfg(feature = "serde")]
 mod serde_tests {
     use super::*;
-    use alloc::vec;
-    
+
+    #[test]
+    fn serialize_with_custom_allocator() {
+        let data: NonEmptyBoundedVec<u8, 2, 8, System> = [1, 2].into();
+        assert_eq!(serde_json::to_string(&data).unwrap(), "[1,2]");
+    }
+
     #[test]
     fn deserialize_nonempty() {
         assert_eq!(
@@ -186,7 +240,7 @@ mod serde_tests {
 mod schema_tests {
     use super::*;
     use schemars::schema_for;
-    
+
     #[test]
     fn json_schema() {
         let root_schema = schema_for!(BoundedVec<u8, 2, 8>);
@@ -201,13 +255,16 @@ mod schema_tests {
 #[cfg(feature = "arbitrary")]
 mod arb_tests {
     use super::*;
-    use alloc::format;
     use proptest::prelude::*;
 
     proptest! {
         #[test]
         fn const_bounded_collections_length_bounded(v: BoundedVec<u8, 1, 2>) {
-            prop_assert!(1 <= v.len() && v.len() <= 2);
+            prop_assert!((1..=2).contains(&v.len()));
         }
     }
 }
+
+#[cfg(any(feature = "borsh", feature = "serde", feature = "arbitrary"))]
+mod features;
+mod policies;

@@ -1,223 +1,314 @@
-use alloc::vec;
+use alloc::alloc::{Allocator, Global};
 use alloc::vec::Vec;
-use core::convert::{TryFrom, TryInto};
-use core::slice::{Iter, IterMut};
+use core::borrow::{Borrow, BorrowMut};
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ops::{Index, IndexMut};
+use core::slice::{Iter, IterMut, SliceIndex};
 use thiserror::Error;
 
-/// Non-empty Vec bounded with minimal (L - lower bound) and maximal (U - upper bound) items quantity.
+mod access;
+#[cfg(any(feature = "serde", feature = "borsh", feature = "arbitrary"))]
+mod features;
+mod growth;
+mod shrink;
+mod transform;
+pub mod witnesses;
+
+pub use growth::{InsertError, PushError};
+use proof::Witness;
+use witnesses::{AllowsEmpty, AtLeast, Full, Limited, Range};
+
+/// A vector whose length stays in the inclusive range `L..=U`.
+///
+/// The default witness requires `L > 0`. Use [`EmptyBoundedVec`] for a zero minimum,
+/// [`NonEmptyVec`] or [`EmptyVec`] for full-range growth and [`FixedVec`] to
+/// disable resizing. Mutable access to the contents is restricted to slices.
+///
+/// ```compile_fail
+/// use const_bounded_collections::BoundedVec;
+/// let mut v: BoundedVec<u8, 1, 4> = [7].into();
+/// let raw: &mut Vec<u8> = v.as_mut();
+/// raw.clear();
+/// ```
 ///
 /// # Type Parameters
 ///
-/// * `W` - witness type to prove vector ranges and shape of interface accordingly
-#[derive(PartialEq, Eq, Debug, Clone, Hash, PartialOrd, Ord)]
+/// * `W` - proof of valid bounds that selects the available methods
+/// * `A` - allocator of the underlying vector, defaulting to [`Global`]
+///
+/// # Panics
+///
+/// **Panic-unsafe.** Cloning propagates panics from element or allocator clones and capacity
+/// overflow. The original vector retains its length and order.
+#[derive(Clone)]
 pub struct BoundedVec<
     T,
     const L: usize,
     const U: usize,
     W = witnesses::NonEmpty<L, U>,
-    #[cfg(feature = "nightly")] A: alloc::alloc::Allocator = alloc::alloc::Global,
+    A: Allocator = Global,
 > {
-    #[cfg(feature = "nightly")]
     inner: Vec<T, A>,
-    #[cfg(not(feature = "nightly"))]
-    inner: Vec<T>,
     witness: W,
 }
 
-/// BoundedVec errors
+// Deriving these traits would require the allocator itself to implement them.
+impl<T: fmt::Debug, const L: usize, const U: usize, W: fmt::Debug, A: Allocator> fmt::Debug
+    for BoundedVec<T, L, U, W, A>
+{
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** A panic from a formatter can leave partial output.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundedVec")
+            .field("inner", &self.inner)
+            .field("witness", &self.witness)
+            .finish()
+    }
+}
+
+impl<T: PartialEq, const L: usize, const U: usize, W, A: Allocator> PartialEq
+    for BoundedVec<T, L, U, W, A>
+{
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** Propagates element comparison panics without changing either vector.
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl<T: Eq, const L: usize, const U: usize, W, A: Allocator> Eq for BoundedVec<T, L, U, W, A> {}
+
+impl<T: PartialOrd, const L: usize, const U: usize, W, A: Allocator> PartialOrd
+    for BoundedVec<T, L, U, W, A>
+{
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** Propagates element comparison panics without changing either vector.
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.inner.partial_cmp(&other.inner)
+    }
+}
+
+impl<T: Ord, const L: usize, const U: usize, W, A: Allocator> Ord for BoundedVec<T, L, U, W, A> {
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** Propagates element comparison panics without changing either vector.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.inner.cmp(&other.inner)
+    }
+}
+
+impl<T: Hash, const L: usize, const U: usize, W, A: Allocator> Hash for BoundedVec<T, L, U, W, A> {
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** A panic while hashing an element may leave the hasher partially updated.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Borrow<[T]> requires the same hash as the borrowed slice.
+        self.as_slice().hash(state);
+    }
+}
+
+/// A length outside the declared range, or an unrepresentable length.
 #[derive(Error, PartialEq, Eq, Debug, Clone)]
 pub enum BoundedVecOutOfBounds {
-    /// Items quantity is less than L (lower bound)
+    /// The requested length exceeds the range of `usize`.
+    #[error("length overflow")]
+    LengthOverflow,
+    /// The length is below the minimum.
     #[error("Lower bound violation: got {got} (expected >= {lower_bound})")]
     LowerBoundError {
         /// L (lower bound)
         lower_bound: usize,
-        /// provided value
+        /// Actual or requested length.
         got: usize,
     },
-    /// Items quantity is more than U (upper bound)
+    /// The length exceeds the maximum.
     #[error("Upper bound violation: got {got} (expected <= {upper_bound})")]
     UpperBoundError {
         /// U (upper bound)
         upper_bound: usize,
-        /// provided value
+        /// Actual or requested length.
         got: usize,
     },
 }
 
-/// Module for type witnesses used to prove vector bounds at compile time
-pub mod witnesses {
-    // NOTE:
-    // we can have prove if needed for some cases like 8/16/32/64 upper bound and operating range,
-    // and make memory layout more efficient:
-    // - decide stackalloc or smallvec or std::vec, depending on range * size_of at compile time
-    // - make some values of vec to be not usize, but other numbers
-
-    /// Compile-time proof of valid bounds. Must be consturcted with same bounds to instantiate `BoundedVec`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
-    pub struct NonEmpty<const L: usize, const U: usize>(());
-
-    /// Possibly empty vector with upper bound.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
-    pub struct Empty<const U: usize>(());
-
-    /// Fixed capacity vector. Cannot be resized.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
-    pub struct Fixed<const C: usize>(());
-
-    /// Fixed small capacity vector. Cannot be resized.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
-    pub struct FixedSmall<const C: u8>(());
-
-    /// Type a compile-time proof of valid bounds
-    pub const fn non_empty<const L: usize, const U: usize>() -> NonEmpty<L, U> {
-        const {
-            if L == 0 {
-                panic!("L must be greater than 0")
-            }
-            if L > U {
-                panic!("L must be less than or equal to U")
-            }
-
-            serde::<U>();
-            NonEmpty::<L, U>(())
-        }
-    }
-
-    const fn serde<const U: usize>() {
-        #[cfg(feature = "schemars")]
-        if U as u128 > u32::MAX as u128 {
-            // there is not const safe way to cast usize to u32, nor to other bigger number
-            panic!(
-                "`schemars` encodes `maxLength` as u32, so `U` must be less than or equal to `u32::MAX`"
-            )
-        }
-
-        #[cfg(feature = "borsh")]
-        if U as u128 > u32::MAX as u128 {
-            panic!(
-                "`borsh` specifies size of dynamic containers as u32, so `U` must be less than or equal to `u32::MAX`"
-            )
-        }
-    }
-
-    /// Type a compile-time proof for possibly empty vector with upper bound
-    pub const fn empty<const U: usize>() -> Empty<U> {
-        const {
-            serde::<U>();
-            Empty::<U>(())
-        }
+/// The trait lives in a private module so only this crate can supply proofs.
+/// Constructors, conversions and decoders all use the same set of valid types.
+mod proof {
+    pub trait Witness<const L: usize, const U: usize>: Copy + core::fmt::Debug + 'static {
+        const PROOF: Self;
     }
 }
 
-impl<T, const U: usize> Default for BoundedVec<T, 0, U, witnesses::Empty<U>> {
-    fn default() -> Self {
-        BoundedVec {
-            inner: Vec::new(),
-            witness: witnesses::empty(),
-        }
+// Preserve the upper-bound policy when changing only the lower bound.
+type PossiblyEmpty<T, const U: usize, Upper, A> = BoundedVec<T, 0, U, Range<AllowsEmpty, Upper>, A>;
+type AtLeastOne<T, const U: usize, Upper, A> = BoundedVec<T, 1, U, Range<AtLeast<1>, Upper>, A>;
+
+/// A possibly empty vector with a checked upper bound.
+pub type EmptyBoundedVec<T, const U: usize, A = Global> =
+    BoundedVec<T, 0, U, witnesses::Empty<U>, A>;
+
+/// A nonempty vector with checked lower and upper bounds.
+pub type NonEmptyBoundedVec<T, const L: usize, const U: usize, A = Global> =
+    BoundedVec<T, L, U, witnesses::NonEmpty<L, U>, A>;
+
+/// A possibly empty vector with standard `Vec` growth.
+pub type EmptyVec<T, A = Global> = BoundedVec<T, 0, { usize::MAX }, Range<AllowsEmpty, Full>, A>;
+
+/// A vector with a positive minimum length and standard `Vec` growth.
+pub type AtLeastVec<T, const L: usize, A = Global> =
+    BoundedVec<T, L, { usize::MAX }, Range<AtLeast<L>, Full>, A>;
+
+/// A nonempty vector with standard `Vec` growth.
+pub type NonEmptyVec<T, A = Global> = AtLeastVec<T, 1, A>;
+
+/// A vector of exactly `N` elements, including the case `N == 0`.
+///
+/// ```compile_fail
+/// use const_bounded_collections::FixedVec;
+/// let mut pair: FixedVec<u8, 2> = [1, 2].into();
+/// pair.push(3);
+/// ```
+pub type FixedVec<T, const N: usize, A = Global> = BoundedVec<T, N, N, witnesses::Fixed<N>, A>;
+
+fn check_len<const L: usize, const U: usize>(got: usize) -> Result<(), BoundedVecOutOfBounds> {
+    if got < L {
+        Err(BoundedVecOutOfBounds::LowerBoundError {
+            lower_bound: L,
+            got,
+        })
+    } else if got > U {
+        Err(BoundedVecOutOfBounds::UpperBoundError {
+            upper_bound: U,
+            got,
+        })
+    } else {
+        Ok(())
     }
 }
 
-impl<T, const U: usize> BoundedVec<T, 0, U, witnesses::Empty<U>> {
-    /// Creates new BoundedVec or returns error if items count is out of bounds
-    ///
-    /// # Parameters
-    ///
-    /// * `items` - vector of items within bounds
+impl<T, const L: usize, const U: usize, W: Witness<L, U>, A: Allocator> BoundedVec<T, L, U, W, A> {
+    /// Wraps a vector without reallocating. Invalid type bounds fail at compile time.
     ///
     /// # Errors
     ///
-    /// * `UpperBoundError` - if `items`` len is more than U (upper bound)
+    /// Returns the violated bound if the length falls outside `L..=U`.
     ///
-    /// # Example
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use const_bounded_collections::witnesses;
-    /// let data: BoundedVec<_, 0, 8, witnesses::Empty<8>> =
-    ///     BoundedVec::<_, 0, 8, witnesses::Empty<8>>::from_vec(vec![1u8, 2]).unwrap();
-    /// ```
-    pub fn from_vec(items: Vec<T>) -> Result<Self, BoundedVecOutOfBounds> {
-        let witness = witnesses::empty::<U>();
-        let len = items.len();
-        if len > U {
-            Err(BoundedVecOutOfBounds::UpperBoundError {
-                upper_bound: U,
-                got: len,
-            })
-        } else {
-            Ok(BoundedVec {
-                inner: items,
-                witness,
-            })
-        }
-    }
-
-    /// Returns the first element of the vector, or `None` if it is empty
+    /// # Panics
     ///
-    /// # Example
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use const_bounded_collections::witnesses;
-    /// use std::convert::TryInto;
+    /// **Panic-unsafe.** On rejection the input is dropped, which can propagate a destructor panic.
     ///
-    /// let data: BoundedVec<u8, 0, 8, witnesses::Empty<8>> = vec![1u8, 2].try_into().unwrap();
-    /// assert_eq!(data.first(), Some(&1u8));
     /// ```
-    pub fn first(&self) -> Option<&T> {
-        self.inner.first()
-    }
-
-    /// Returns `true` if the vector contains no elements
-    ///
-    /// # Example
+    /// use const_bounded_collections::{BoundedVec, EmptyBoundedVec};
+    /// assert!(BoundedVec::<u8, 2, 8>::from_vec(vec![1, 2]).is_ok());
+    /// assert!(EmptyBoundedVec::<u8, 8>::from_vec(vec![]).is_ok());
     /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use const_bounded_collections::witnesses;
-    /// use std::convert::TryInto;
-    ///
-    /// let data: BoundedVec<u8, 0, 8, witnesses::Empty<8>> = vec![1u8, 2].try_into().unwrap();
-    /// assert_eq!(data.is_empty(), false);
-    /// ```
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Returns the last element of the vector, or `None` if it is empty
-    ///
-    /// # Example
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use const_bounded_collections::witnesses;
-    /// use std::convert::TryInto;
-    ///
-    /// let data: BoundedVec<u8, 0, 8, witnesses::Empty<8>> = vec![1u8, 2].try_into().unwrap();
-    /// assert_eq!(data.last(), Some(&2u8));
-    /// ```
-    pub fn last(&self) -> Option<&T> {
-        self.inner.last()
+    pub fn from_vec(items: Vec<T, A>) -> Result<Self, BoundedVecOutOfBounds> {
+        check_len::<L, U>(items.len())?;
+        Ok(Self {
+            inner: items,
+            witness: W::PROOF,
+        })
     }
 }
 
-/// Methods which works for all witnesses
-impl<T, const L: usize, const U: usize, W> BoundedVec<T, L, U, W> {
-    /// # Safety
-    /// ## Panics
+impl<T, const L: usize, const U: usize, W: Witness<L, U>, A: Allocator> TryFrom<Vec<T, A>>
+    for BoundedVec<T, L, U, W, A>
+{
+    type Error = BoundedVecOutOfBounds;
+
+    /// # Panics
     ///
-    /// Panics if will be greater than `U`.
-    pub fn push(&mut self, item: T) {
-        let len = self.inner.len();
-        // NOTE: need to thing if split unbounded `usize::MAX`(panic) and bounded(return error)
-        if len == U {
-            panic!(
-                "Cannot push item to BoundedVec: length {} is already at upper bound {}",
-                len, U
-            );
+    /// **Panic-unsafe.** A destructor may panic when a rejected vector is dropped.
+    fn try_from(value: Vec<T, A>) -> Result<Self, Self::Error> {
+        Self::from_vec(value)
+    }
+}
+
+impl<T, const L: usize, const U: usize, W: Witness<L, U>, A: Allocator + Default> From<[T; L]>
+    for BoundedVec<T, L, U, W, A>
+{
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** Propagates a panic from the allocator's default constructor.
+    fn from(arr: [T; L]) -> Self {
+        let mut inner = Vec::with_capacity_in(L, A::default());
+        inner.extend(arr);
+        Self {
+            inner,
+            witness: W::PROOF,
         }
-        self.inner.push(item);
+    }
+}
+
+impl<T, const U: usize, Upper, A: Allocator + Default> Default
+    for BoundedVec<T, 0, U, Range<AllowsEmpty, Upper>, A>
+where
+    Range<AllowsEmpty, Upper>: Witness<0, U>,
+{
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** Propagates a panic from the allocator's default constructor.
+    fn default() -> Self {
+        Self::new_in(A::default())
+    }
+}
+
+impl<T, const U: usize, Upper, A: Allocator> BoundedVec<T, 0, U, Range<AllowsEmpty, Upper>, A>
+where
+    Range<AllowsEmpty, Upper>: Witness<0, U>,
+{
+    /// Creates an empty vector without allocating.
+    pub fn new_in(allocator: A) -> Self {
+        Self {
+            inner: Vec::new_in(allocator),
+            witness: Range::PROOF,
+        }
+    }
+}
+
+impl<T, const U: usize, Upper> BoundedVec<T, 0, U, Range<AllowsEmpty, Upper>>
+where
+    Range<AllowsEmpty, Upper>: Witness<0, U>,
+{
+    /// Creates an empty vector with the global allocator.
+    pub fn new() -> Self {
+        Self::new_in(Global)
+    }
+}
+
+impl<T, const L: usize, const U: usize, W, A: Allocator> BoundedVec<T, L, U, W, A> {
+    /// Returns the current length. Only possibly empty vectors expose `is_empty`.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.inner.len()
     }
 
-    /// Returns a reference to underlying `Vec``
+    /// Allocated element capacity, which can exceed the logical upper bound.
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    /// Returns the allocator of the underlying vector.
+    pub fn allocator(&self) -> &A {
+        self.inner.allocator()
+    }
+
+    /// Returns a mutable slice for operations such as sorting, swapping and reversing.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.inner.as_mut_slice()
+    }
+
+    /// Removes the length constraints without reallocating.
+    pub fn into_vec(self) -> Vec<T, A> {
+        self.inner
+    }
+
+    /// Returns a reference to underlying `Vec`
     ///
     /// # Example
     /// ```
@@ -227,50 +318,11 @@ impl<T, const L: usize, const U: usize, W> BoundedVec<T, L, U, W> {
     /// let data: BoundedVec<_, 2, 8> = vec![1u8, 2].try_into().unwrap();
     /// assert_eq!(data.as_vec(), &vec![1u8,2]);
     /// ```
-    pub fn as_vec(&self) -> &Vec<T> {
+    pub fn as_vec(&self) -> &Vec<T, A> {
         &self.inner
     }
 
-    /// Removes the subslice indicated by the given range from the vector,
-    /// returning a double-ended iterator over the removed subslice.
-    ///
-    /// If the iterator is dropped before being fully consumed,
-    /// it drops the remaining removed elements.
-    ///
-    /// The returned iterator keeps a mutable borrow on the vector to optimize
-    /// its implementation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the starting point is greater than the end point or if
-    /// the end point is greater than the length of the vector.
-    ///
-    /// # Leaking
-    ///
-    /// If the returned iterator goes out of scope without being dropped (due to
-    /// [`mem::forget`], for example), the vector may have lost and leaked
-    /// elements arbitrarily, including elements outside the range.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = vec![1, 2, 3];
-    /// let u: Vec<_> = v.drain(1..).collect();
-    /// assert_eq!(v, &[1]);
-    /// assert_eq!(u, &[2, 3]);
-    ///
-    /// // A full range clears the vector, like `clear()` does
-    /// v.drain(..);
-    /// assert_eq!(v, &[]);
-    /// ```
-    pub fn drain<R>(&mut self, range: R) -> alloc::vec::Drain<'_, T>
-    where
-        R: core::ops::RangeBounds<usize>,
-    {
-        self.inner.drain(range)
-    }
-
-    /// Returns an underlying `Vec``
+    /// Returns an underlying `Vec`
     ///
     /// # Example
     /// ```
@@ -280,8 +332,8 @@ impl<T, const L: usize, const U: usize, W> BoundedVec<T, L, U, W> {
     /// let data: BoundedVec<_, 2, 8> = vec![1u8, 2].try_into().unwrap();
     /// assert_eq!(data.to_vec(), vec![1u8,2]);
     /// ```
-    pub fn to_vec(self) -> Vec<T> {
-        self.inner
+    pub fn to_vec(self) -> Vec<T, A> {
+        self.into_vec()
     }
 
     /// Extracts a slice containing the entire vector.
@@ -318,7 +370,7 @@ impl<T, const L: usize, const U: usize, W> BoundedVec<T, L, U, W> {
     ///
     /// ```
     /// use const_bounded_collections::BoundedVec;
-    /// let data: BoundedVec<u8, 2, 8> = [1u8,2].into();
+    /// let mut data: BoundedVec<u8, 2, 8> = [1u8,2].into();
     /// let elem = *data.get_mut(1).unwrap();
     /// assert_eq!(elem, 2);
     /// ```
@@ -337,318 +389,28 @@ impl<T, const L: usize, const U: usize, W> BoundedVec<T, L, U, W> {
     }
 }
 
-impl<T, const L: usize, const U: usize> BoundedVec<T, L, U, witnesses::NonEmpty<L, U>> {
-    /// Creates new BoundedVec or returns error if items count is out of bounds
-    ///
-    /// # Parameters
-    ///
-    /// * `items` - vector of items within bounds
-    ///
-    /// # Errors
-    ///
-    /// * `LowerBoundError` - if `items`` len is less than L (lower bound)
-    /// * `UpperBoundError` - if `items`` len is more than U (upper bound)
-    ///
-    /// # Example
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use const_bounded_collections::witnesses;
-    /// let data: BoundedVec<_, 2, 8, witnesses::NonEmpty<2, 8>> =
-    ///     BoundedVec::<_, 2, 8, witnesses::NonEmpty<2, 8>>::from_vec(vec![1u8, 2]).unwrap();
-    /// ```
-    pub fn from_vec(items: Vec<T>) -> Result<Self, BoundedVecOutOfBounds> {
-        let witness = witnesses::non_empty::<L, U>();
-        let len = items.len();
-        if len < L {
-            Err(BoundedVecOutOfBounds::LowerBoundError {
-                lower_bound: L,
-                got: len,
-            })
-        } else if len > U {
-            Err(BoundedVecOutOfBounds::UpperBoundError {
-                upper_bound: U,
-                got: len,
-            })
-        } else {
-            Ok(BoundedVec {
-                inner: items,
-                witness,
-            })
-        }
-    }
-
-    /// Returns the number of elements in the vector
-    ///
-    /// # Example
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use std::convert::TryInto;
-    ///
-    /// let data: BoundedVec<u8, 2, 4> = vec![1u8,2].try_into().unwrap();
-    /// assert_eq!(data.len(), 2);
-    /// ```
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Returns the first element of non-empty Vec
-    ///
-    /// # Example
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use std::convert::TryInto;
-    ///
-    /// let data: BoundedVec<_, 2, 8> = vec![1u8, 2].try_into().unwrap();
-    /// assert_eq!(*data.first(), 1);
-    /// ```
-    pub fn first(&self) -> &T {
-        #[allow(clippy::unwrap_used)]
-        self.inner.first().unwrap()
-    }
-
-    /// Returns the last element of non-empty Vec
-    ///
-    /// # Example
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use std::convert::TryInto;
-    ///
-    /// let data: BoundedVec<_, 2, 8> = vec![1u8, 2].try_into().unwrap();
-    /// assert_eq!(*data.last(), 2);
-    /// ```
-    pub fn last(&self) -> &T {
-        #[allow(clippy::unwrap_used)]
-        self.inner.last().unwrap()
-    }
-
-    /// Create a new `BoundedVec` by consuming `self` and mapping each element.
-    ///
-    /// This is useful as it keeps the knowledge that the length is >= U, <= L,
-    /// even through the old `BoundedVec` is consumed and turned into an iterator.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// let data: BoundedVec<u8, 2, 8> = [1u8,2].into();
-    /// let data = data.mapped(|x|x*2);
-    /// assert_eq!(data, [2u8,4].into());
-    /// ```
-    pub fn mapped<F, N>(self, map_fn: F) -> BoundedVec<N, L, U, witnesses::NonEmpty<L, U>>
-    where
-        F: FnMut(T) -> N,
-    {
-        BoundedVec {
-            inner: self.inner.into_iter().map(map_fn).collect::<Vec<_>>(),
-            witness: witnesses::non_empty(),
-        }
-    }
-
-    /// Create a new `BoundedVec` by mapping references to the elements of self
-    ///
-    /// This is useful as it keeps the knowledge that the length is >= U, <= L,
-    /// will still hold for new `BoundedVec`
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// let data: BoundedVec<u8, 2, 8> = [1u8,2].into();
-    /// let data = data.mapped_ref(|x|x*2);
-    /// assert_eq!(data, [2u8,4].into());
-    /// ```
-    pub fn mapped_ref<F, N>(&self, map_fn: F) -> BoundedVec<N, L, U, witnesses::NonEmpty<L, U>>
-    where
-        F: FnMut(&T) -> N,
-    {
-        BoundedVec {
-            inner: self.inner.iter().map(map_fn).collect::<Vec<_>>(),
-            witness: witnesses::non_empty(),
-        }
-    }
-
-    /// Create a new `BoundedVec` by consuming `self` and mapping each element
-    /// to a `Result`.
-    ///
-    /// This is useful as it keeps the knowledge that the length is preserved
-    /// even through the old `BoundedVec` is consumed and turned into an iterator.
-    ///
-    /// As this method consumes self, returning an error means that this
-    /// vec is dropped. I.e. this method behaves roughly like using a
-    /// chain of `into_iter()`, `map`, `collect::<Result<Vec<N>,E>>` and
-    /// then converting the `Vec` back to a `Vec1`.
-    ///
-    ///
-    /// # Errors
-    ///
-    /// Once any call to `map_fn` returns a error that error is directly
-    /// returned by this method.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// let data: BoundedVec<u8, 2, 8> = [1u8,2].into();
-    /// let data: Result<BoundedVec<u8, 2, 8>, _> = data.try_mapped(|x| Err("failed"));
-    /// assert_eq!(data, Err("failed"));
-    /// ```
-    pub fn try_mapped<F, N, E>(
-        self,
-        map_fn: F,
-    ) -> Result<BoundedVec<N, L, U, witnesses::NonEmpty<L, U>>, E>
-    where
-        F: FnMut(T) -> Result<N, E>,
-    {
-        let mut map_fn = map_fn;
-        let mut out = Vec::with_capacity(self.len());
-        for element in self.inner.into_iter() {
-            out.push(map_fn(element)?);
-        }
-        #[allow(clippy::unwrap_used)]
-        Ok(BoundedVec::<N, L, U, witnesses::NonEmpty<L, U>>::from_vec(out).unwrap())
-    }
-
-    /// Create a new `BoundedVec` by mapping references of `self` elements
-    /// to a `Result`.
-    ///
-    /// This is useful as it keeps the knowledge that the length is preserved
-    /// even through the old `BoundedVec` is consumed and turned into an iterator.
-    ///
-    /// # Errors
-    ///
-    /// Once any call to `map_fn` returns a error that error is directly
-    /// returned by this method.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// let data: BoundedVec<u8, 2, 8> = [1u8,2].into();
-    /// let data: Result<BoundedVec<u8, 2, 8>, _> = data.try_mapped_ref(|x| Err("failed"));
-    /// assert_eq!(data, Err("failed"));
-    /// ```
-    pub fn try_mapped_ref<F, N, E>(
-        &self,
-        map_fn: F,
-    ) -> Result<BoundedVec<N, L, U, witnesses::NonEmpty<L, U>>, E>
-    where
-        F: FnMut(&T) -> Result<N, E>,
-    {
-        let mut map_fn = map_fn;
-        let mut out = Vec::with_capacity(self.len());
-        for element in self.inner.iter() {
-            out.push(map_fn(element)?);
-        }
-        #[allow(clippy::unwrap_used)]
-        Ok(BoundedVec::<N, L, U, witnesses::NonEmpty<L, U>>::from_vec(out).unwrap())
-    }
-
-    /// Returns the last and all the rest of the elements
-    pub fn split_last(&self) -> (&T, &[T]) {
-        #[allow(clippy::unwrap_used)]
-        self.inner.split_last().unwrap()
-    }
-
-    /// Return a new BoundedVec with indices included
-    pub fn enumerated(self) -> BoundedVec<(usize, T), L, U, witnesses::NonEmpty<L, U>> {
-        #[allow(clippy::unwrap_used)]
-        self.inner
-            .into_iter()
-            .enumerate()
-            .collect::<Vec<(usize, T)>>()
-            .try_into()
-            .unwrap()
-    }
-
-    /// Return a Some(BoundedVec) or None if `v` is empty
-    /// # Example
-    /// ```
-    /// use const_bounded_collections::BoundedVec;
-    /// use const_bounded_collections::OptBoundedVecToVec;
-    ///
-    /// let opt_bv_none = BoundedVec::<u8, 2, 8>::opt_empty_vec(vec![]).unwrap();
-    /// assert!(opt_bv_none.is_none());
-    /// assert_eq!(opt_bv_none.to_vec(), Vec::<u8>::new());
-    /// let opt_bv_some = BoundedVec::<u8, 2, 8>::opt_empty_vec(vec![0u8, 2]).unwrap();
-    /// assert!(opt_bv_some.is_some());
-    /// assert_eq!(opt_bv_some.to_vec(), vec![0u8, 2]);
-    /// ```
-    pub fn opt_empty_vec(
-        v: Vec<T>,
-    ) -> Result<Option<BoundedVec<T, L, U, witnesses::NonEmpty<L, U>>>, BoundedVecOutOfBounds> {
-        if v.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Self::from_vec(v)?))
-        }
-    }
-}
-
-/// A non-empty Vec with no effective upper-bound on its length.
-/// Lenght is bounded to `u32::MAX``
-#[cfg(any(feature = "schemars", feature = "borsh"))]
-pub type NonEmptyVec<T> =
-    BoundedVec<T, 1, { u32::MAX as usize }, witnesses::NonEmpty<1, { u32::MAX as usize }>>;
-
-/// A non-empty Vec with no effective upper-bound on its length
-#[cfg(not(any(feature = "schemars", feature = "borsh")))]
-pub type NonEmptyVec<T> = BoundedVec<T, 1, { usize::MAX }, witnesses::NonEmpty<1, { usize::MAX }>>;
-
-/// Possibly empty Vec with upper-bound on its length
-pub type EmptyBoundedVec<T, const U: usize> = BoundedVec<T, 0, U, witnesses::Empty<U>>;
-
-/// Non-empty Vec with bounded length
-pub type NonEmptyBoundedVec<T, const L: usize, const U: usize> =
-    BoundedVec<T, L, U, witnesses::NonEmpty<L, U>>;
-
-impl<T, const L: usize, const U: usize> TryFrom<Vec<T>>
-    for BoundedVec<T, L, U, witnesses::NonEmpty<L, U>>
+impl<T, const L: usize, const U: usize, W, A: Allocator> From<BoundedVec<T, L, U, W, A>>
+    for Vec<T, A>
 {
-    type Error = BoundedVecOutOfBounds;
-
-    fn try_from(value: Vec<T>) -> Result<Self, Self::Error> {
-        Self::from_vec(value)
-    }
-}
-
-impl<T, const U: usize> TryFrom<Vec<T>> for BoundedVec<T, 0, U, witnesses::Empty<U>> {
-    type Error = BoundedVecOutOfBounds;
-
-    fn try_from(value: Vec<T>) -> Result<Self, Self::Error> {
-        Self::from_vec(value)
-    }
-}
-
-// when feature(const_evaluatable_checked) is stable cover all array sizes (L..=U)
-impl<T, const L: usize, const U: usize> From<[T; L]>
-    for BoundedVec<T, L, U, witnesses::NonEmpty<L, U>>
-{
-    fn from(arr: [T; L]) -> Self {
-        BoundedVec {
-            inner: arr.into(),
-            witness: witnesses::non_empty(),
-        }
-    }
-}
-
-impl<T, const L: usize, const U: usize> From<BoundedVec<T, L, U, witnesses::NonEmpty<L, U>>>
-    for Vec<T>
-{
-    fn from(v: BoundedVec<T, L, U, witnesses::NonEmpty<L, U>>) -> Self {
+    fn from(v: BoundedVec<T, L, U, W, A>) -> Self {
         v.inner
     }
 }
 
-impl<T, const L: usize, const U: usize, W> IntoIterator for BoundedVec<T, L, U, W> {
+impl<T, const L: usize, const U: usize, W, A: Allocator> IntoIterator
+    for BoundedVec<T, L, U, W, A>
+{
     type Item = T;
-    type IntoIter = vec::IntoIter<T>;
+    type IntoIter = <Vec<T, A> as IntoIterator>::IntoIter;
 
     fn into_iter(self) -> Self::IntoIter {
         self.inner.into_iter()
     }
 }
 
-impl<'a, T, const L: usize, const U: usize, W> IntoIterator for &'a BoundedVec<T, L, U, W> {
+impl<'a, T, const L: usize, const U: usize, W, A: Allocator> IntoIterator
+    for &'a BoundedVec<T, L, U, W, A>
+{
     type Item = &'a T;
     type IntoIter = core::slice::Iter<'a, T>;
 
@@ -657,7 +419,9 @@ impl<'a, T, const L: usize, const U: usize, W> IntoIterator for &'a BoundedVec<T
     }
 }
 
-impl<'a, T, const L: usize, const U: usize, W> IntoIterator for &'a mut BoundedVec<T, L, U, W> {
+impl<'a, T, const L: usize, const U: usize, W, A: Allocator> IntoIterator
+    for &'a mut BoundedVec<T, L, U, W, A>
+{
     type Item = &'a mut T;
     type IntoIter = core::slice::IterMut<'a, T>;
 
@@ -666,312 +430,87 @@ impl<'a, T, const L: usize, const U: usize, W> IntoIterator for &'a mut BoundedV
     }
 }
 
-impl<T, const L: usize, const U: usize, W> AsRef<Vec<T>> for BoundedVec<T, L, U, W> {
-    fn as_ref(&self) -> &Vec<T> {
+impl<T, const L: usize, const U: usize, W, A: Allocator> AsRef<Vec<T, A>>
+    for BoundedVec<T, L, U, W, A>
+{
+    fn as_ref(&self) -> &Vec<T, A> {
         &self.inner
     }
 }
 
-impl<T, const L: usize, const U: usize, W> AsRef<[T]> for BoundedVec<T, L, U, W> {
+impl<T, const L: usize, const U: usize, W, A: Allocator> AsRef<[T]> for BoundedVec<T, L, U, W, A> {
     fn as_ref(&self) -> &[T] {
         self.inner.as_ref()
     }
 }
 
-impl<T, const L: usize, const U: usize, W> AsMut<Vec<T>> for BoundedVec<T, L, U, W> {
-    fn as_mut(&mut self) -> &mut Vec<T> {
-        self.inner.as_mut()
-    }
-}
-
-impl<T, const L: usize, const U: usize, W> AsMut<[T]> for BoundedVec<T, L, U, W> {
+impl<T, const L: usize, const U: usize, W, A: Allocator> AsMut<[T]> for BoundedVec<T, L, U, W, A> {
     fn as_mut(&mut self) -> &mut [T] {
         self.inner.as_mut()
     }
 }
 
-/// Option<BoundedVec<T, _, _>> to Vec<T>
-pub trait OptBoundedVecToVec<T> {
-    /// Option<BoundedVec<T, _, _>> to Vec<T>
-    fn to_vec(self) -> Vec<T>;
+/// Converts an optional bounded vector into a vector with the same allocator type.
+pub trait OptBoundedVecToVec<T, A: Allocator = Global> {
+    /// Convert an optional bounded vector to a `Vec`, using an empty vector for `None`.
+    ///
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** For `None`, propagates a panic from the allocator's default constructor.
+    fn to_vec(self) -> Vec<T, A>;
 }
 
-impl<T, const L: usize, const U: usize> OptBoundedVecToVec<T>
-    for Option<BoundedVec<T, L, U, witnesses::NonEmpty<L, U>>>
+impl<T, const L: usize, const U: usize, Upper, A: Allocator + Default> OptBoundedVecToVec<T, A>
+    for Option<BoundedVec<T, L, U, Range<AtLeast<L>, Upper>, A>>
 {
-    fn to_vec(self) -> Vec<T> {
-        self.map(|bv| bv.into()).unwrap_or_default()
+    fn to_vec(self) -> Vec<T, A> {
+        self.map_or_else(|| Vec::new_in(A::default()), BoundedVec::to_vec)
     }
 }
 
-impl<T, const U: usize> From<BoundedVec<T, 0, U>> for EmptyBoundedVec<T, U> {
-    fn from(this: BoundedVec<T, 0, U>) -> Self {
-        Self {
-            inner: this.inner,
-            witness: witnesses::empty(),
-        }
+impl<T, const L: usize, const U: usize, W, A: Allocator> Borrow<[T]> for BoundedVec<T, L, U, W, A> {
+    fn borrow(&self) -> &[T] {
+        self.as_slice()
     }
 }
 
-/// Suports encoding and decoding with [borsh](https://crates.io/crates/borsh), and BorshSchema.
+impl<T, const L: usize, const U: usize, W, A: Allocator> BorrowMut<[T]>
+    for BoundedVec<T, L, U, W, A>
+{
+    fn borrow_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+/// # Panics
 ///
-/// By default Borsh uses u32 as length prefix for sequences.
-/// For bounded we used u8, u16 or u32 depending on the U.
-/// Increase or decreaasing U may not always be backward compatible.
-#[cfg(feature = "borsh")]
-mod borsh_impl {
-    use super::*;
-    use alloc::collections::btree_map::{BTreeMap, Entry};
-    use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
+/// **Panic-unsafe.** Indexing panics for an invalid index or slice range. Use [`BoundedVec::get`]
+/// to check an index without panicking.
+impl<T, const L: usize, const U: usize, W, A: Allocator, I: SliceIndex<[T]>> Index<I>
+    for BoundedVec<T, L, U, W, A>
+{
+    type Output = I::Output;
 
-    impl<T: BorshSerialize, const L: usize, const U: usize, W> BorshSerialize
-        for BoundedVec<T, L, U, W>
-    {
-        fn serialize<Writer: borsh::io::Write>(
-            &self,
-            writer: &mut Writer,
-        ) -> borsh::io::Result<()> {
-            let len = self.inner.len();
-            if U <= usize::from(u8::MAX) {
-                #[expect(clippy::expect_used)]
-                let len: u8 = len.try_into().expect("proved by design");
-                len.serialize(writer)?;
-            } else if U <= usize::from(u16::MAX) {
-                #[expect(clippy::expect_used)]
-                let len: u16 = len.try_into().expect("proved by design");
-                len.serialize(writer)?;
-            } else {
-                #[expect(clippy::expect_used)]
-                let len: u32 = len.try_into().expect("proved by design");
-                len.serialize(writer)?;
-            };
-
-            // adapted from internals of borsh-rs
-            let data = self.as_slice();
-            if let Some(u8_slice) = T::u8_slice(data) {
-                writer.write_all(u8_slice)?;
-            } else {
-                for item in data {
-                    item.serialize(writer)?;
-                }
-            }
-            Ok(())
-        }
-    }
-
-    impl<T: BorshDeserialize, const U: usize> BorshDeserialize for EmptyBoundedVec<T, U> {
-        fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
-            Ok(Self::from(BoundedVec::<T, 0, U>::deserialize_reader(
-                reader,
-            )?))
-        }
-    }
-
-    impl<T: BorshDeserialize, const L: usize, const U: usize> BorshDeserialize for BoundedVec<T, L, U> {
-        fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
-            let len = if U <= usize::from(u8::MAX) {
-                usize::from(u8::deserialize_reader(reader)?)
-            } else if U <= usize::from(u16::MAX) {
-                usize::from(u16::deserialize_reader(reader)?)
-            } else {
-                let len = u32::deserialize_reader(reader)?;
-                usize::try_from(len).map_err(|_| {
-                    borsh::io::Error::new(
-                        borsh::io::ErrorKind::Other,
-                        alloc::format!("Length overflow: got {len}"),
-                    )
-                })?
-            };
-            if len < L {
-                return Err(borsh::io::Error::new(
-                    borsh::io::ErrorKind::Other,
-                    alloc::format!("Lower bound violation: got {len} (expected >= {L})"),
-                ));
-            } else if len > U {
-                return Err(borsh::io::Error::new(
-                    borsh::io::ErrorKind::Other,
-                    alloc::format!("Upper bound violation: got {len} (expected <= {U})"),
-                ));
-            }
-            // adapted from internals for borsh-rs
-            let data = if len == 0 {
-                Vec::new()
-            } else if let Some(vec_bytes) = T::vec_from_reader(len as u32, reader)? {
-                vec_bytes
-            } else {
-                let el_size = core::mem::size_of::<T>() as u32;
-                let cautious =
-                    core::cmp::max(core::cmp::min(len as u32, 4096 / el_size), 1) as usize;
-
-                // TODO(16): return capacity allocation when we can safely do that.
-                let mut result = Vec::with_capacity(cautious);
-                for _ in 0..len {
-                    result.push(T::deserialize_reader(reader)?);
-                }
-                result
-            };
-
-            Ok(Self {
-                inner: data,
-                witness: witnesses::non_empty(),
-            })
-        }
-    }
-
-    impl<T: BorshSchema, const L: usize, const U: usize, W> BorshSchema for BoundedVec<T, L, U, W> {
-        fn add_definitions_recursively(
-            definitions: &mut BTreeMap<borsh::schema::Declaration, borsh::schema::Definition>,
-        ) {
-            let len_width = if U <= usize::from(u8::MAX) {
-                1
-            } else if U <= usize::from(u16::MAX) {
-                2
-            } else {
-                4 // proven by design
-            };
-
-            let definition = borsh::schema::Definition::Sequence {
-                length_width: len_width,
-                #[expect(clippy::expect_used)]
-                length_range: core::ops::RangeInclusive::<u64>::new(
-                    u64::try_from(L).expect("proved by design"),
-                    u64::try_from(U).expect("proved by design"),
-                ),
-                elements: T::declaration(),
-            };
-            match definitions.entry(Self::declaration()) {
-                Entry::Occupied(occ) => {
-                    let existing_def = occ.get();
-                    assert_eq!(
-                        existing_def,
-                        &definition,
-                        "Redefining type schema for {}. Types with the same names are not supported.",
-                        occ.key()
-                    );
-                }
-                Entry::Vacant(vac) => {
-                    vac.insert(definition);
-                }
-            }
-            T::add_definitions_recursively(definitions);
-        }
-
-        fn declaration() -> borsh::schema::Declaration {
-            alloc::format!("BoundedVec<{}, {}, {}>", T::declaration(), L, U)
-        }
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** Panics on an invalid index or range.
+    #[track_caller]
+    fn index(&self, index: I) -> &Self::Output {
+        &self.inner[index]
     }
 }
 
-#[allow(clippy::unwrap_used)]
-#[cfg(feature = "arbitrary")]
-mod arbitrary {
-
-    use super::*;
-    use proptest::collection::vec;
-    use proptest::prelude::Arbitrary;
-    use proptest::prelude::*;
-    use proptest::strategy::BoxedStrategy;
-
-    impl<T: Arbitrary, const L: usize, const U: usize> Arbitrary
-        for BoundedVec<T, L, U, witnesses::NonEmpty<L, U>>
-    where
-        T::Strategy: 'static,
-    {
-        type Strategy = BoxedStrategy<Self>;
-        type Parameters = ();
-
-        fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
-            vec(any::<T>(), L..=U)
-                .prop_map(|items| Self::from_vec(items).unwrap())
-                .boxed()
-        }
-    }
-}
-
-#[cfg(feature = "serde")]
-mod serde_impl {
-    use super::*;
-    use serde::{Deserialize, Serialize};
-
-    // direct impl to unify serde in one place instead of doing attribute on declaration and deserialize here
-    impl<T: Serialize, const L: usize, const U: usize, W> Serialize for BoundedVec<T, L, U, W> {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: serde::Serializer,
-        {
-            self.inner.serialize(serializer)
-        }
-    }
-
-    impl<'de, T: Deserialize<'de>, const U: usize> Deserialize<'de> for EmptyBoundedVec<T, U> {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            let inner = Vec::<T>::deserialize(deserializer)?;
-            if inner.len() > U {
-                return Err(serde::de::Error::custom(alloc::format!(
-                    "Upper bound violation: got {} (expected <= {})",
-                    inner.len(),
-                    U
-                )));
-            };
-            Ok(Self {
-                inner,
-                witness: witnesses::empty(),
-            })
-        }
-    }
-
-    impl<'de, T: Deserialize<'de>, const L: usize, const U: usize> Deserialize<'de>
-        for BoundedVec<T, L, U>
-    {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            let inner = Vec::<T>::deserialize(deserializer)?;
-            if inner.len() < L {
-                return Err(serde::de::Error::custom(alloc::format!(
-                    "Lower bound violation: got {} (expected >= {})",
-                    inner.len(),
-                    L
-                )));
-            } else if inner.len() > U {
-                return Err(serde::de::Error::custom(alloc::format!(
-                    "Upper bound violation: got {} (expected <= {})",
-                    inner.len(),
-                    U
-                )));
-            };
-            Ok(Self {
-                inner,
-                witness: witnesses::non_empty(),
-            })
-        }
-    }
-
-    #[cfg(feature = "schemars")]
-    mod schema {
-        use super::*;
-        use alloc::borrow::Cow;
-
-        // we cannot use `serde` attributes, because these do not work with `const`, only numeric literals supported
-        impl<T: schemars::JsonSchema, const L: usize, const U: usize, W> schemars::JsonSchema
-            for BoundedVec<T, L, U, W>
-        {
-            fn schema_name() -> Cow<'static, str> {
-                alloc::format!("BoundedVec{}Min{}Max{}", T::schema_name(), L, U).into()
-            }
-
-            fn json_schema(r#gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-                schemars::json_schema!({
-                    "type": "array",
-                    "items": T::json_schema(r#gen),
-                    "minItems": L as u32,
-                    "maxItems": U as u32
-                })
-            }
-        }
+/// # Panics
+///
+/// **Panic-unsafe.** Mutable indexing panics for an invalid index or slice range before mutation.
+impl<T, const L: usize, const U: usize, W, A: Allocator, I: SliceIndex<[T]>> IndexMut<I>
+    for BoundedVec<T, L, U, W, A>
+{
+    /// # Panics
+    ///
+    /// **Panic-unsafe.** Panics on an invalid index or range before mutation.
+    #[track_caller]
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        &mut self.inner[index]
     }
 }

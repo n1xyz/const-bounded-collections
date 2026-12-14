@@ -2,8 +2,9 @@
   description = "Bounded vector development environment";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     rust-overlay.url = "github:oxalica/rust-overlay";
+    rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
@@ -24,10 +25,11 @@
       };
 
       packages.${system}.check = pkgs.writeShellScriptBin "check" ''
-        cargo hack check --feature-powerset --no-dev-deps --exclude-features=nightly
-        cargo hack test --each-feature --exclude-features=nightly
-        cargo fmt --all -- --check --color always        
-        cargo hack clippy --each-feature --exclude-features=nightly
+        set -e
+        cargo hack check --feature-powerset --no-dev-deps
+        cargo hack test --each-feature
+        cargo fmt --all -- --check --color always
+        cargo hack clippy --each-feature
       '';
     };
 }
